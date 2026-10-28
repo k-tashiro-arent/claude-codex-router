@@ -166,6 +166,22 @@ class CostLogTests(TempDirCase):
     def test_sync_without_state_waits_for_full(self):
         self.assertEqual(route.sync_costs(), {})                      # if there are no cost records yet, the first now or sample reads everything
 
+    def test_one_sync_at_a_time(self):
+        """While another run adds cost records, a run that does not wait adds nothing (it would read the same previous position and add the rows twice)."""
+        import fcntl
+        p = os.path.join(route.CLAUDE_HOME, 'projects', 'proj', 'a.jsonl')
+        os.makedirs(os.path.dirname(p))
+        with open(p, 'w') as f:
+            f.write(self._claude_line('m1', 'r1', '2026-10-06T01:00:00Z', 5))
+        os.makedirs(route.DATA)
+        with open(route.COST_STATE + '.lock', 'a') as other:
+            fcntl.flock(other, fcntl.LOCK_EX)
+            self.assertIsNone(route.sync_costs(full=True, wait=False))
+            self.assertFalse(os.path.exists(route.COST_LOG['claude']))
+        self.assertEqual(route.sync_costs(full=True, wait=False)['claude'], 1)
+        self.assertEqual(route.sync_costs(wait=False)['claude'], 0)
+        self.assertEqual(sorted(os.listdir(route.DATA)), ['cost-claude.jsonl', 'cost-state.json', 'cost-state.json.lock'])   # no temporary file left
+
     def test_codex_counts_increments_of_the_running_total(self):
         p = os.path.join(route.CODEX_HOME, 'sessions', '2026', '10', '06', 's.jsonl')
         os.makedirs(os.path.dirname(p))
@@ -426,6 +442,59 @@ class CleanPointsTests(unittest.TestCase):
         far = route.CONFIRM + 600
         self.assertEqual(route.clean_points([(0, 63.0), (100, 2.0), (100 + far, 3.0)]), [[(0, 63.0)], [(100, 2.0), (100 + far, 3.0)]])
         self.assertEqual(route.clean_points([(0, 63.0), (100, 2.0), (100 + far, 63.0)]), [[(0, 63.0), (100 + far, 63.0)]])
+
+    @staticmethod
+    def _by_recount(pts):
+        """The rule written directly: count the later observations again at every point."""
+        segs, level, j = [[]], None, 0
+        for i, (t, u) in enumerate(pts):
+            j = max(j, i + 1)
+            while j < len(pts) and pts[j][0] <= t + route.CONFIRM:
+                j += 1
+            later = [v for _, v in pts[i + 1:max(j, i + 2)]]
+            if level is None:
+                segs[-1].append((t, u))
+                level = u
+            elif u >= level - route.EPS:
+                hi = sum(1 for v in later if v >= u - route.EPS)
+                lo = sum(1 for v in later if v < u - route.EPS and not (v <= route.RESET_U < level))
+                if hi >= lo:
+                    level = max(level, u)
+                    segs[-1].append((t, level))
+            else:
+                lo = sum(1 for v in later if v < level - route.EPS)
+                if u <= route.RESET_U and later and lo > len(later) - lo:
+                    segs.append([(t, u)])
+                    level = u
+        return segs
+
+    def test_same_as_counting_again_at_every_point(self):
+        rng = random.Random(7)
+        for _ in range(3000):
+            t, u, pts = 0.0, rng.uniform(0, 100), []
+            gap = rng.choice([1, 300, 2000, 7200])
+            for _ in range(rng.randint(0, 40)):
+                t += rng.choice([0, rng.uniform(0, gap)])
+                r = rng.random()
+                if r < 0.1:
+                    u = rng.choice([0.0, 3.0, 5.0, 5.5, rng.uniform(0, 8)])   # resets, and values on both sides of RESET_U
+                elif r < 0.3:
+                    pts.append((t, round(max(0.0, u - rng.choice([0.5, 1, 20, rng.uniform(0, 40)])), 1)))   # a stale value
+                    continue
+                else:
+                    u = min(100.0, u + rng.choice([0, 0.25, 0.5, 1, rng.uniform(0, 5)]))
+                pts.append((t, round(u, rng.choice([0, 1]))))
+            pts.sort()
+            self.assertEqual(route.clean_points(pts), self._by_recount(pts), pts)
+
+    def test_dense_observations(self):
+        """Observations every few seconds (many sessions writing): the same result, without recounting each CONFIRM range."""
+        rng = random.Random(3)
+        pts, u = [], 0.0
+        for i in range(6000):
+            u = min(100.0, u + rng.choice([0, 0, 0.01]))
+            pts.append((i * 2.0, round(u if rng.random() > 0.2 else max(0.0, u - 3), 2)))
+        self.assertEqual(route.clean_points(pts), self._by_recount(pts))
 
     def test_series_total_adds_across_resets_without_negative_use(self):
         t0, r = at('2026-10-05 08:00'), at('2026-10-12 08:00')

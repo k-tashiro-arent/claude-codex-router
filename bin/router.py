@@ -154,8 +154,9 @@ def fetch_prices(timeout=30):
     if not isinstance(d, dict) or len(d) < 100:
         raise ValueError('unexpected price data format')
     os.makedirs(DATA, exist_ok=True)
-    tmp = PRICE_FILE + '.tmp'
-    json.dump(d, open(tmp, 'w'))
+    tmp = f'{PRICE_FILE}.{os.getpid()}.tmp'   # its own name, so that runs writing at the same time do not replace each other's file
+    with open(tmp, 'w') as f:
+        json.dump(d, f)
     os.replace(tmp, PRICE_FILE)
     return d
 
@@ -363,10 +364,23 @@ def _token_pace_rows(path, start, name):
     return out, start + end
 
 
-def sync_costs(full=False):
+def sync_costs(full=False, wait=True):
     """Add the new part of the conversation logs to the cost records. Unless full, read from the previous position (if there are no cost records yet, the first now or sample reads everything).
     In the same read, add the usage in the Codex conversation logs and the claude-token-pace records (if found) to the usage records (overlapping rows are not added).
+    One run at a time (flock on COST_STATE.lock): two runs reading the same previous position would add the same rows twice.
+    If another run holds the lock, wait for it, or (not wait) return None without adding anything.
     Returns {side: rows added, 'usage': usage rows added}."""
+    import fcntl
+    os.makedirs(DATA, exist_ok=True)
+    with open(COST_STATE + '.lock', 'a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return None
+        return _sync_costs(full)
+
+
+def _sync_costs(full):
     import fcntl
     try:
         state = json.load(open(COST_STATE))
@@ -439,8 +453,9 @@ def sync_costs(full=False):
     record(sorted(usage, key=lambda x: x['ts']))
     added['usage'] = len(usage)
     os.makedirs(DATA, exist_ok=True)
-    tmp = COST_STATE + '.tmp'
-    json.dump(state, open(tmp, 'w'))
+    tmp = f'{COST_STATE}.{os.getpid()}.tmp'
+    with open(tmp, 'w') as f:
+        json.dump(state, f)
     os.replace(tmp, COST_STATE)
     return added
 
@@ -757,25 +772,53 @@ def clean_points(pts):
     Several sessions each write the last usage they received, so stale values mix in between new ones.
     A risen value is taken if most later observations are the same or higher (this drops values that only look risen because of mixed-in stale values; values at or below RESET_U that look post-reset are not counted).
     A dropped value starts a new segment as a reset if it is at or below RESET_U and most later observations are also below the current value. Otherwise it is discarded as a stale value.
-    Later observations: those within CONFIRM seconds. If there are none, the next one."""
-    segs, level, j = [[]], None, 0
+    Later observations: those within CONFIRM seconds. If there are none, the next one.
+    The later observations are kept counted by value (a Fenwick tree over the distinct values) as the range slides, so dense observations
+    do not make each point recount everything within CONFIRM seconds."""
+    vals = sorted({u for _, u in pts})
+    tree = [0] * (len(vals) + 1)
+
+    def add(u, d):
+        k = bisect.bisect_left(vals, u) + 1
+        while k <= len(vals):
+            tree[k] += d
+            k += k & -k
+
+    def below(k):   # the number of later observations among the k smallest distinct values
+        c = 0
+        while k > 0:
+            c += tree[k]
+            k -= k & -k
+        return c
+
+    segs, level, j, a, b = [[]], None, 0, 0, 0   # [a, b): the later observations now counted
     for i, (t, u) in enumerate(pts):
         j = max(j, i + 1)
         while j < len(pts) and pts[j][0] <= t + CONFIRM:
             j += 1
-        later = [v for _, v in pts[i + 1:max(j, i + 2)]]
+        e = min(max(j, i + 2), len(pts))
+        while b < e:
+            add(pts[b][1], 1)
+            b += 1
+        while a < i + 1:
+            add(pts[a][1], -1)
+            a += 1
+        n = b - a
         if level is None:
             segs[-1].append((t, u))
             level = u
         elif u >= level - EPS:
-            hi = sum(1 for v in later if v >= u - EPS)
-            lo = sum(1 for v in later if v < u - EPS and not (v <= RESET_U < level))   # values that look post-reset are not counted
+            k = bisect.bisect_left(vals, u - EPS)
+            lo = below(k)
+            hi = n - lo
+            if RESET_U < level:   # values that look post-reset (at or below RESET_U) are not counted
+                lo -= below(min(k, bisect.bisect_right(vals, RESET_U)))
             if hi >= lo:
                 level = max(level, u)
                 segs[-1].append((t, level))
         else:
-            lo = sum(1 for v in later if v < level - EPS)
-            if u <= RESET_U and later and lo > len(later) - lo:
+            lo = below(bisect.bisect_left(vals, level - EPS))
+            if u <= RESET_U and n and lo > n - lo:
                 segs.append([(t, u)])
                 level = u
     return segs
@@ -1596,7 +1639,9 @@ def decide_now(t, main=MAIN):
         notes.append(sn)
     record(rows)
     try:
-        sync_costs(full=not os.path.exists(COST_STATE))   # if there are no cost records yet (before sample), read all the conversation logs
+        # if there are no cost records yet (before sample), read all the conversation logs. Never wait for another run adding them (a delegation waits on this answer)
+        if sync_costs(full=not os.path.exists(COST_STATE), wait=False) is None:
+            notes.append('cost records are being added by another run; decided on the records so far')
     except Exception as e:   # noqa: BLE001 — decide even if the cost records could not be added
         notes.append(f'could not add cost records: {e}')
     states, n2, left = window_states(rows, t)
@@ -1703,7 +1748,7 @@ def write_forecast(rows, t, log=None, n=N_SAMP):
     """Write forecast_data to FORECAST_FILE (replaced at once, so that a reader never sees half of it). Returns the number of windows written."""
     d = forecast_data(rows, t, log=log, n=n)
     os.makedirs(DATA, exist_ok=True)
-    tmp = FORECAST_FILE + '.tmp'
+    tmp = f'{FORECAST_FILE}.{os.getpid()}.tmp'
     with open(tmp, 'w') as f:
         json.dump(d, f, separators=(',', ':'))
     os.replace(tmp, FORECAST_FILE)
