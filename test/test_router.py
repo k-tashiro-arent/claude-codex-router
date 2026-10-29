@@ -853,6 +853,45 @@ class ForecastTests(unittest.TestCase):
         self.assertAlmostEqual(sum(c for a, c in un if a >= t0 + 48 * H), 2.0 * 72, delta=0.01)   # $2 an hour also for the 3 held-back days
         self.assertEqual([e for e in un if e[0] < t0 + 48 * H], ev)
 
+    def test_held_back_time_ends_at_a_reset_in_the_middle(self):
+        # 95% two days after the start, the window is reset (back to 0 with the same reset time) on day 3, and use goes on: the use after it is real
+        t0 = at('2026-10-01 00:00')
+        ev = [(t0 + k * H + 1, 2.0) for k in range(5 * 24)]
+        rows = [{'ts': t0 + k * H, 'side': 'claude', 'id': 'weekly_all', 'win': 10080, 'u': min(2.0 * k, 99.0), 'r': int(t0 + 7 * D)} for k in range(0, 72, 6)]
+        rows += [{'ts': t0 + k * H, 'side': 'claude', 'id': 'weekly_all', 'win': 10080, 'u': 2.0 * (k - 72), 'r': int(t0 + 7 * D)} for k in range(72, 120, 6)]
+        sers = route.load_series('claude', rows)
+        held = route.held_back(sers.values(), t0 + 5 * D)
+        self.assertEqual([(a, b) for a, b, _, _ in held], [(t0 + 48 * H, t0 + 72 * H)])
+        un = route.unheld(ev, held)
+        self.assertEqual([e for e in un if e[0] >= t0 + 72 * H], [e for e in ev if e[0] >= t0 + 72 * H])
+
+    def test_only_the_held_back_time_is_replaced(self):
+        # held back from 10:05 to 11:50: the events at 10:01 and 11:55 (in the same 15-minute cells) stay, and the pace fills exactly 105 minutes
+        t0 = at('2026-10-01 00:00')
+        ev = [(t0 + k * 600, 1.0) for k in range(60)] + [(t0 + 10 * H + 60, 5.0), (t0 + 11 * H + 55 * 60, 7.0)]
+        ev.sort()
+        tc, end = t0 + 10 * H + 5 * 60, t0 + 11 * H + 50 * 60
+        un = route.unheld(ev, [(tc, end, t0, 10080 * 60)])
+        self.assertIn((t0 + 10 * H + 60, 5.0), un)
+        self.assertIn((t0 + 11 * H + 55 * 60, 7.0), un)
+        pace = sum(c for a, c in ev if a < tc) / (tc - t0)
+        self.assertAlmostEqual(sum(c for a, c in un if tc <= a < end), pace * (end - tc), delta=1e-9)
+        self.assertEqual([e for e in un if not tc <= e[0] < end], [e for e in ev if not tc <= e[0] < end])
+        self.assertTrue(all(c <= pace * route.HOLD_STEP + 1e-9 for a, c in un if tc <= a < end))   # still spread every HOLD_STEP seconds
+
+    def test_a_shorter_window_overwrites_a_longer_one(self):
+        t0 = at('2026-10-01 00:00')
+        ev = [(t0 + k * 600, 1.0) for k in range(6 * 24)]                   # $1 every 10 minutes for a day
+        weekly = (t0 + 12 * H, t0 + 20 * H, t0, 10080 * 60)
+        session = (t0 + 14 * H + 300, t0 + 16 * H + 100, t0 + 11 * H, 300 * 60)
+        un = route.unheld(ev, [weekly, session])
+        week_pace = sum(c for a, c in ev if weekly[2] <= a < weekly[0]) / (weekly[0] - weekly[2])
+        session_pace = sum(c for a, c in ev if session[2] <= a < session[0]) / (session[0] - session[2])
+        got = sum(c for a, c in un if weekly[0] <= a < weekly[1])
+        want = week_pace * (8 * H - (session[1] - session[0])) + session_pace * (session[1] - session[0])
+        self.assertAlmostEqual(got, want, delta=1e-9)
+        self.assertEqual([e for e in un if not weekly[0] <= e[0] < weekly[1]], [e for e in ev if not weekly[0] <= e[0] < weekly[1]])
+
 
 def bracket(kind, r, length_min, side='claude'):
     """Reads just before and after the start of the period ending at r: the window's length is known from the records (the API gives none for Claude)."""

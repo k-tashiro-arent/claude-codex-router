@@ -560,36 +560,55 @@ class _Cum:
 
 def held_back(sers, t):
     """[(from, to, window start, window length in s)] of the held-back time known at t: in each period of each window (not model-scoped), from the first read
-    at or above U_HOLD (at or before t) until the reset (cut at t)."""
+    at or above U_HOLD (at or before t) until the period ends (cut at t). A period reset in the middle (usage back to 0 with the same reset time)
+    ends at the first read after that reset, and the period after it starts there."""
     out = []
     for ser in sers:
         if ser.scoped:
             continue
         for g in ser.groups:
             tc = next((p for p, u in g['pts'] if u >= U_HOLD and p <= t), None)
-            end = min(g['r'], t)
+            end = min(g['end'], t)
             if tc is not None and end > tc:
-                out.append((tc, end, g['r'] - ser.win, ser.win))
+                out.append((tc, end, g['start'], ser.win))
     return out
 
 
 def unheld(ev, held):
     """ev (events before now) with the held-back time replaced by use at the pace before it (from the window start until the first read at or above U_HOLD),
-    spread every HOLD_STEP seconds; shorter windows overwrite longer ones. The forecast is of the use if there were no limit, so the inputs are too."""
-    hs = [h for h in sorted(held, key=lambda h: -h[3]) if h[0] - h[2] >= HOLD_STEP]
+    spread every HOLD_STEP seconds; shorter windows overwrite longer ones. The forecast is of the use if there were no limit, so the inputs are too.
+    Only the held-back time itself is replaced: events outside it stay as they are, even in the same HOLD_STEP cell."""
+    hs = [h for h in sorted(held, key=lambda h: h[3]) if h[0] - h[2] >= HOLD_STEP]
     if not hs:
         return ev
     cum = _Cum(ev)
-    over = {}
+    done, add = [], []   # done: the replaced time so far, [(from, to)] apart and in order (shorter windows first)
     for tc, end, start, _ in hs:
         pace = (cum.at(tc) - cum.at(start)) / (tc - start)
-        for k in range(int(tc // HOLD_STEP), int(math.ceil(end / HOLD_STEP))):
-            over[k] = (pace, end)
-    out = [e for e in ev if int(e[0] // HOLD_STEP) not in over]
-    for k, (p, end) in over.items():
-        a, b = k * HOLD_STEP, min((k + 1) * HOLD_STEP, end)
-        if b > a:
-            out.append(((a + b) / 2, p * (b - a)))
+        a = tc
+        for d0, d1 in done + [(end, end)]:       # the parts of [tc, end) not replaced yet
+            b = min(d0, end)
+            k = math.floor(a / HOLD_STEP)
+            while a < b:
+                c = min(b, (k + 1) * HOLD_STEP)
+                if c > a:
+                    add.append(((a + c) / 2, pace * (c - a)))
+                    a = c
+                k += 1
+            a = max(a, d1)
+        merged = []
+        for d0, d1 in sorted(done + [(tc, end)]):
+            if merged and d0 <= merged[-1][1]:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], d1))
+            else:
+                merged.append((d0, d1))
+        done = merged
+    starts = [d0 for d0, _ in done]
+
+    def replaced(s):
+        i = bisect.bisect_right(starts, s) - 1
+        return i >= 0 and s < done[i][1]
+    out = [e for e in ev if not replaced(e[0])] + add
     out.sort()
     return out
 
