@@ -434,8 +434,34 @@ class CleanPointsTests(unittest.TestCase):
         segs = route.clean_points(pts)
         self.assertEqual(segs, [[(0, 27.0), (60, 28.0)], [(120, 0.0), (180, 0.0), (240, 1.0), (300, 2.0)]])   # the stale 28 right after it is dropped too
 
-    def test_drop_not_near_zero_never_splits(self):
+    def test_stale_values_in_a_row_do_not_split(self):
         pts = [(0, 21.0), (1200, 16.0), (2200, 17.0), (9000, 22.0)]   # sparse observations, with stale values arriving in a row
+        self.assertEqual(len(route.clean_points(pts)), 1)
+
+    def test_lasting_drop_above_reset_u_is_a_change_of_the_limit(self):
+        # 100% → 50% with the same reset time, the later observations staying on the new scale
+        pts = [(0, 90.0), (600, 96.0), (1200, 100.0), (1500, 100.0), (3600, 50.0)] + [(3600 + k * 600, 50.0 + k) for k in range(1, 8)]
+        self.assertEqual(route.clean_points(pts), [[(0, 90.0), (600, 96.0), (1200, 100.0)], [(3600, 50.0)] + [(3600 + k * 600, 50.0 + k) for k in range(1, 8)]])
+        # one observation back at the old level within RESCALE_CONFIRM: the lower values may be stale ones, so not a change
+        back = pts + [(3600 + route.RESCALE_CONFIRM - 60, 100.0)]
+        self.assertEqual(len(route.clean_points(sorted(back))), 1)
+
+    def test_too_few_lower_observations_are_not_a_change(self):
+        n = route.RESCALE_MIN_N - 1
+        pts = [(0, 80.0)] + [(600 * k, 40.0) for k in range(1, n + 2)]   # the drop and n observations after it, then nothing
+        self.assertEqual(len(route.clean_points(pts)), 1)
+
+    def test_lower_values_for_a_short_time_or_at_few_times_are_not_a_change(self):
+        pts = [(0, 60.0)] + [(60 * k, 40.0) for k in range(1, 11)]                    # 10 minutes so far (stale values may still be followed by 60)
+        self.assertEqual(len(route.clean_points(pts)), 1)
+        pts = [(0, 60.0)] + [(600 * k, 40.0) for k in range(1, 5) for _ in range(2)]   # each read written twice: 4 times only
+        self.assertEqual(len(route.clean_points(pts)), 1)
+
+    def test_lasting_small_disagreement_is_not_a_change(self):
+        # one source shows 1 less for hours (rounding), or a few less: not a change of the limit
+        pts = [(0, 75.0)] + [(60 * k, 74.0 if k % 4 else 75.0) for k in range(1, 300)]
+        self.assertEqual(len(route.clean_points(pts)), 1)
+        pts = [(0, 39.0)] + [(60 * k, 33.0) for k in range(1, 300)]   # to more than RESCALE_RATIO of the level
         self.assertEqual(len(route.clean_points(pts)), 1)
 
     def test_without_points_within_confirm_the_next_one_decides(self):
@@ -463,13 +489,21 @@ class CleanPointsTests(unittest.TestCase):
                     segs[-1].append((t, level))
             else:
                 lo = sum(1 for v in later if v < level - route.EPS)
+                after = [(s, v) for s, v in pts[i + 1:] if s <= t + route.RESCALE_CONFIRM]
+                later2 = [v for _, v in after]
                 if u <= route.RESET_U and later and lo > len(later) - lo:
+                    segs.append([(t, u)])
+                    level = u
+                elif (u > route.RESET_U and level - u >= route.RESCALE_DROP and u <= level * route.RESCALE_RATIO
+                      and len({s for s, _ in after}) >= route.RESCALE_MIN_N and after[-1][0] - t >= route.CONFIRM
+                      and all(v < level - route.EPS for v in later2)):
                     segs.append([(t, u)])
                     level = u
         return segs
 
     def test_same_as_counting_again_at_every_point(self):
         rng = random.Random(7)
+        changes = 0
         for _ in range(3000):
             t, u, pts = 0.0, rng.uniform(0, 100), []
             gap = rng.choice([1, 300, 2000, 7200])
@@ -478,6 +512,8 @@ class CleanPointsTests(unittest.TestCase):
                 r = rng.random()
                 if r < 0.1:
                     u = rng.choice([0.0, 3.0, 5.0, 5.5, rng.uniform(0, 8)])   # resets, and values on both sides of RESET_U
+                elif r < 0.15:
+                    u = u * rng.choice([0.5, 0.97, rng.uniform(0.2, 1)])        # changes of the limit (some too small to count)
                 elif r < 0.3:
                     pts.append((t, round(max(0.0, u - rng.choice([0.5, 1, 20, rng.uniform(0, 40)])), 1)))   # a stale value
                     continue
@@ -485,7 +521,10 @@ class CleanPointsTests(unittest.TestCase):
                     u = min(100.0, u + rng.choice([0, 0.25, 0.5, 1, rng.uniform(0, 5)]))
                 pts.append((t, round(u, rng.choice([0, 1]))))
             pts.sort()
-            self.assertEqual(route.clean_points(pts), self._by_recount(pts), pts)
+            segs = route.clean_points(pts)
+            self.assertEqual(segs, self._by_recount(pts), pts)
+            changes += sum(1 for sg in segs[1:] if sg[0][1] > route.RESET_U)
+        self.assertGreater(changes, 20)   # the rule for a change of the limit is exercised too
 
     def test_dense_observations(self):
         """Observations every few seconds (many sessions writing): the same result, without recounting each CONFIRM range."""
@@ -503,6 +542,22 @@ class CleanPointsTests(unittest.TestCase):
         self.assertEqual(len(s.groups), 2)
         self.assertAlmostEqual(s.total(t0 + 199 * 1800), 99 * 0.2 + 99 * 0.2)
         self.assertAlmostEqual(s.u_at(t0 + 150 * 1800), 50 * 0.2)
+
+    def test_series_after_a_change_of_the_limit(self):
+        # the previous period used 80%; in this one, 60% then the limit doubles (60% → 30%, the same reset time), then 10% more
+        r0, t0 = at('2026-10-05 08:00'), at('2026-10-05 08:00')
+        r1 = r0 + 7 * D
+        samples = [(r0 - 7 * D + k * H, 0.5 * k, r0) for k in range(1, 161)]                 # 80% at the end of the previous period
+        samples += [(t0 + k * H, 1.0 * k, r1) for k in range(0, 61)] + [(t0 + 60.5 * H, 60.0, r1)]   # 60% after 60 hours
+        change = t0 + 61 * H
+        samples += [(change + k * 1800, 30.0 + 0.5 * k, r1) for k in range(0, 21)]          # 30% → 40%, read every 30 minutes
+        s = route.Series('codex', '7d', 10080, samples)
+        g = s.groups[-1]
+        self.assertAlmostEqual(g['ratio'], 0.5)
+        self.assertEqual(s.period_at(change + 5 * H), (t0, r1))                              # the period goes on from its start
+        self.assertAlmostEqual(s.u_at(change + 5 * H), 35.0)                                 # the usage as shown
+        self.assertAlmostEqual(s.total(change + 10 * H), 0.5 * (80 + 60) + 10)               # on the new scale, the 30% not counted twice
+        self.assertAlmostEqual(s.total(change + 10 * H) - s.total(change - 2 * H), 0.5 + 10)  # 59% → 60% before the change is 0.5 on the new scale
 
 
 class LimitTests(TempDirCase):
@@ -551,6 +606,23 @@ class LimitTests(TempDirCase):
             self.assertEqual(src, 'blend')
             self.assertAlmostEqual(L, 100 * (c + h0 * route.LIMIT_PRIOR_U / 100) / (u + route.LIMIT_PRIOR_U), delta=10)
         self.assertLess(route.limit_usd(ser, cs_, 48.0, t, r0 + 7 * D, 10080)[0], route.limit_usd(ser, cs_, 10.0, r0 + 10 * H, r0 + 7 * D, 10080)[0])
+
+    def test_limit_follows_a_change_of_the_limit(self):
+        # $5 per hour throughout. Before the change 0.5% per hour ($1,000); the limit doubles 40.5 hours into the period (20% → 10%), then 0.25% per hour ($2,000)
+        r0 = at('2026-10-08 00:00')
+        r1 = r0 + 7 * D
+        change, t = r0 + 40.5 * H, r0 + 50.5 * H
+        cs_ = self._flat(t, 20, 5.0)
+        samples = [(r0 - 7 * D + k * 1800, 0.25 * k, r0) for k in range(1, 336)]            # the previous period: 0.5% per hour
+        samples += [(r0 + k * 1800, 0.25 * k, r1) for k in range(0, 81)]                     # 20% after 40 hours
+        samples += [(change + k * 1800, 10.0 + 0.125 * k, r1) for k in range(0, 21)]         # 12.5% at t
+        ser = route.Series('codex', '7d', 10080, samples)
+        self.assertAlmostEqual(ser.u_at(t), 12.5)
+        self.assertAlmostEqual(route.limit_hist(ser, cs_, r0), 2000.0, delta=60)            # the previous period, on the new scale
+        self.assertAlmostEqual(route.limit_hist(ser, cs_, t), 2000.0, delta=60)
+        L, src = route.limit_usd(ser, cs_, 12.5, t, r1, 10080)
+        self.assertEqual(src, 'blend')
+        self.assertAlmostEqual(L, 2000.0, delta=60)
 
     def test_reset_in_the_middle_of_the_period(self):
         t = at('2026-10-08 12:00')
@@ -864,6 +936,21 @@ class ForecastTests(unittest.TestCase):
         self.assertEqual([(a, b) for a, b, _, _ in held], [(t0 + 48 * H, t0 + 72 * H)])
         un = route.unheld(ev, held)
         self.assertEqual([e for e in un if e[0] >= t0 + 72 * H], [e for e in ev if e[0] >= t0 + 72 * H])
+
+    def test_held_back_time_after_a_change_of_the_limit(self):
+        # 96% at hour 48, the limit doubles at hour 50 (→ 50%), then 1% per hour: held back up to the change, and again from 95% on the new scale
+        t0 = at('2026-10-01 00:00')
+        r, change = int(t0 + 7 * D), t0 + 50 * H
+        rows = [{'ts': t0 + k * H, 'side': 'codex', 'id': '7d', 'win': 10080, 'u': min(2.0 * k, 99.0), 'r': r} for k in range(0, 50)]
+        rows += [{'ts': change + j * 1800, 'side': 'codex', 'id': '7d', 'win': 10080, 'u': 50.0 + 0.5 * j, 'r': r} for j in range(0, 101)]
+        t = change + 50 * H
+        ser = route.load_series('codex', rows)['7d']
+        held = route.held_back([ser], t)
+        self.assertEqual([(a, b, s) for a, b, s, _ in held], [(t0 + 48 * H, change, t0), (change + 45 * H, t, t0)])
+        ev = route.usage_events(ser, t)
+        self.assertAlmostEqual(sum(v for _, v in ev), ser.total(t))                        # all growth on the new scale, the 50% not spread again
+        self.assertAlmostEqual(ser.total(t), 50.0 + 50.0)                                 # the 98% before the change is the 50% after it
+        self.assertFalse([a for a, _ in ev if change - 1800 < a < change])
 
     def test_only_the_held_back_time_is_replaced(self):
         # held back from 10:05 to 11:50: the events at 10:01 and 11:55 (in the same 15-minute cells) stay, and the pace fills exactly 105 minutes

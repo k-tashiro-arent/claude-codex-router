@@ -561,7 +561,8 @@ class _Cum:
 def held_back(sers, t):
     """[(from, to, window start, window length in s)] of the held-back time known at t: in each period of each window (not model-scoped), from the first read
     at or above U_HOLD (at or before t) until the period ends (cut at t). A period reset in the middle (usage back to 0 with the same reset time)
-    ends at the first read after that reset, and the period after it starts there."""
+    ends at the first read after that reset, and the period after it starts there. A change of the limit in the middle ends the held-back time
+    the same way, and it is looked for again on the new scale (the window start stays the period's)."""
     out = []
     for ser in sers:
         if ser.scoped:
@@ -784,17 +785,29 @@ def forecast(ev, t, xs, n=N_SAMP, seed=0):
 CONFIRM = 1800   # whether a rise or drop in usage is real is decided by majority vote of the observations within this many seconds after it
 EPS = 0.5        # margin (%) within which usage values are treated as equal
 RESET_U = 5.0    # only a drop to this or below in the middle of a period is treated as a reset (a reset counts again from 0)
+RESCALE_CONFIRM = 3 * 3600   # a drop above RESET_U is a change of the limit only if no observation within this many seconds after it is back at the level
+RESCALE_MIN_N = 5            # ... and they are at this many times or more, the last one CONFIRM or more after it (a few stale values in a row are not enough)
+RESCALE_DROP = 2.0           # ... and it drops by at least this much (%; sources may disagree by 1 in rounding for hours)
+RESCALE_RATIO = 0.8          # ... and to at most this share of the level (stale values from other sessions lag by a little)
 
 
 def clean_points(pts):
-    """From the observations [(ts, u)] of one period (in time order), drop stale values and cut at resets in the middle. Returns a list of segments (usage never decreases within a segment).
+    """From the observations [(ts, u)] of one period (in time order), drop stale values and cut at resets and at changes of the limit in the middle.
+    Returns a list of segments (usage never decreases within a segment). A segment after the first starts at or below RESET_U after a reset, and above
+    RESET_U after a change of the limit (the period goes on, its usage shown on a new scale).
     Several sessions each write the last usage they received, so stale values mix in between new ones.
     A risen value is taken if most later observations are the same or higher (this drops values that only look risen because of mixed-in stale values; values at or below RESET_U that look post-reset are not counted).
-    A dropped value starts a new segment as a reset if it is at or below RESET_U and most later observations are also below the current value. Otherwise it is discarded as a stale value.
+    A dropped value starts a new segment as a reset if it is at or below RESET_U and most later observations are also below the current value.
+    A value above RESET_U dropped by at least RESCALE_DROP and to at most RESCALE_RATIO of the current value starts a new segment as a change of the limit
+    if observations follow within RESCALE_CONFIRM seconds at RESCALE_MIN_N or more distinct times, the last one at least CONFIRM seconds after it,
+    and none of them is back at the current value.
+    Otherwise a dropped value is discarded as a stale value.
     Later observations: those within CONFIRM seconds. If there are none, the next one.
     The later observations are kept counted by value (a Fenwick tree over the distinct values) as the range slides, so dense observations
-    do not make each point recount everything within CONFIRM seconds."""
+    do not make each point recount everything within CONFIRM seconds. Those within RESCALE_CONFIRM are looked at only for a drop that may be a change
+    of the limit, and the part already found below the current value is not looked at again."""
     vals = sorted({u for _, u in pts})
+    ts = [t for t, _ in pts]
     tree = [0] * (len(vals) + 1)
 
     def add(u, d):
@@ -810,7 +823,8 @@ def clean_points(pts):
             k -= k & -k
         return c
 
-    segs, level, j, a, b = [[]], None, 0, 0, 0   # [a, b): the later observations now counted
+    segs, level, j, a, b = [[]], None, 0, 0, 0   # [a, b): the later observations now counted (within CONFIRM)
+    chk = [None, 0, None]   # for a change of the limit: [level, up to which index the observations are below it, the first one back at it]
     for i, (t, u) in enumerate(pts):
         j = max(j, i + 1)
         while j < len(pts) and pts[j][0] <= t + CONFIRM:
@@ -840,6 +854,19 @@ def clean_points(pts):
             if u <= RESET_U and n and lo > n - lo:
                 segs.append([(t, u)])
                 level = u
+            elif u > RESET_U and level - u >= RESCALE_DROP and u <= level * RESCALE_RATIO:
+                j2 = bisect.bisect_right(ts, t + RESCALE_CONFIRM)   # the observations within RESCALE_CONFIRM: (i, j2)
+                if j2 - (i + 1) >= RESCALE_MIN_N and ts[j2 - 1] - t >= CONFIRM:
+                    if chk[0] != level or (chk[2] is not None and chk[2] <= i):
+                        chk[:] = [level, i, None]
+                    if chk[2] is None:
+                        m = max(chk[1], i) + 1
+                        while m < j2 and pts[m][1] < level - EPS:
+                            m += 1
+                        chk[1], chk[2] = m - 1, (m if m < j2 else None)
+                    if chk[2] is None and len(set(ts[i + 1:j2])) >= RESCALE_MIN_N:
+                        segs.append([(t, u)])
+                        level = u
     return segs
 
 
@@ -942,32 +969,44 @@ class Series:
         for c in clusters:
             segs = clean_points(sorted(c['pts']))
             groups.append({'r': c['r'], 'pts': segs[0]})
-            groups += [{'r': c['r'], 'pts': sg, 'start': sg[0][0]} for sg in segs[1:]]
+            for sg in segs[1:]:
+                if sg[0][1] > RESET_U:   # a change of the limit (clean_points): the period goes on, its usage on a new scale (ratio: new ÷ old)
+                    groups.append({'r': c['r'], 'pts': sg, 'from': sg[0][1], 'ratio': sg[0][1] / groups[-1]['pts'][-1][1]})
+                else:
+                    groups.append({'r': c['r'], 'pts': sg, 'start': sg[0][0]})
         groups.sort(key=lambda c: c['pts'][0][0])
         for i, g in enumerate(groups):
+            if 'ratio' in g:          # the same period as the part before the change
+                g['start'] = groups[i - 1]['start']
             g.setdefault('start', min(g['r'] - self.win, g['pts'][0][0]))
+            g.setdefault('from', 0.0)   # the usage the part starts from (0, except after a change of the limit)
             nxt = groups[i + 1]['pts'][0][0] if i + 1 < len(groups) else None
             g['end'] = min(g['r'], nxt) if nxt else g['r']
+        k = 1.0
+        for g in reversed(groups):     # k: converts the part's usage to the scale of the latest part
+            g['k'] = k
+            k *= g.get('ratio', 1.0)
         self.groups = groups
         gs = [(g['pts'][0][0], g['end'], [p for p, _ in g['pts']], [u for _, u in g['pts']]) for g in groups]
         self._gs, self._firsts, self._base = gs, [g[0] for g in gs], []
         self.first = gs[0][0] if gs else float('inf')
         acc = 0.0
-        for _, _, _, us in gs:
+        for g, (_, _, _, us) in zip(groups, gs):
             self._base.append(acc)
-            acc += us[-1]
+            acc += g['k'] * (us[-1] - g['from'])
 
     def total(self, t):
-        """Running total used up to t (%; summed across resets)."""
+        """Running total used up to t (%; summed across resets, on the scale of the latest limit)."""
         i = bisect.bisect_right(self._firsts, t) - 1
         if i < 0:
             return 0.0
         _, _, xs, us = self._gs[i]
-        return self._base[i] + us[bisect.bisect_right(xs, t) - 1]
+        g = self.groups[i]
+        return self._base[i] + g['k'] * (us[bisect.bisect_right(xs, t) - 1] - g['from'])
 
     def period_at(self, t):
         """(start, reset) of the period t is in, or None. After a reset in the middle of a period (usage back to 0 with the same reset time), the start
-        is the first read after it."""
+        is the first read after it. After a change of the limit, the period goes on: the start stays."""
         i = bisect.bisect_right(self._firsts, t) - 1
         if i < 0 or t >= self._gs[i][1]:
             return None
@@ -1082,16 +1121,18 @@ def read_log():
 def usage_events(ser, t):
     """[(time, growth in %)] of one window from its usage records (for the exhaust probability of a window with no cost to estimate from).
     The growth seen at the first observation of a period (from 0 at the period start) is spread evenly over the 15-minute slots from the period start to that observation;
-    later growth (between two reads) is put at the later read. A period with no read at all counts as no use."""
+    later growth (between two reads) is put at the later read. A period with no read at all counts as no use.
+    After a change of the limit, only the growth from the first read on the new scale counts; all growth is on the scale of the latest limit."""
     ev = []
     for g in ser.groups:
         pts = [p for p in g['pts'] if p[0] <= t]
         if not pts:
             continue
         t1, u1 = pts[0]
+        s = g['k']
         k = max(int(math.ceil((t1 - g['start']) / Q)), 1)
-        ev += [(t1 - (j + 0.5) * (t1 - g['start']) / k, u1 / k) for j in range(k)] if u1 > 0 else []
-        ev += [(b, ub - ua) for (_, ua), (b, ub) in zip(pts, pts[1:]) if ub > ua]
+        ev += [(t1 - (j + 0.5) * (t1 - g['start']) / k, s * u1 / k) for j in range(k)] if u1 > 0 and 'ratio' not in g else []
+        ev += [(b, s * (ub - ua)) for (_, ua), (b, ub) in zip(pts, pts[1:]) if ub > ua]
     return sorted(ev)
 
 
