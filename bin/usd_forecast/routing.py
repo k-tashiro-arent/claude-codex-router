@@ -18,9 +18,9 @@ def _anchors(horizons):
 def quantile_paths(horizons, laws, n):
     """Match midpoint quantile ranks across horizons and keep paths cumulative.
 
-    Each returned path contains one USD amount per anchor. Following
-    routebridge33, carry a rank's earlier value forward if the next marginal
-    would otherwise put that rank below its previous spending.
+    Each returned path contains one USD amount per anchor. A rank's earlier
+    value is carried forward if the next marginal would otherwise put that
+    rank below its previous spending.
     """
     times = _anchors(horizons)
     laws = tuple(laws)

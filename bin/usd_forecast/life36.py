@@ -1,4 +1,4 @@
-"""Lifecycle dispatch for the validated life36 cumulative USD forecast."""
+"""Pick the cumulative USD forecast by the length of the local history: under one day, one to three days, three days or more."""
 
 from math import isfinite
 
@@ -51,8 +51,9 @@ class UsageCostForecast:
                 events, observed_from, now, horizons, n=n, seed=seed
             )
 
-        # The bridge32 curve transition reduces the first-day weight linearly
-        # from day one until the switch to the mature forecast at day three.
+        # From day one to day three, blend the forecast25 law on the whole history with the
+        # first-day law on the latest day. The weight of the latest day falls linearly from 1 at
+        # day one to 0 at day three, where the mature forecast takes over.
         rows = [list(side) for side in events]
         reference = self.young.reference.predict(
             rows, observed_from, now, horizons, n=n, seed=seed

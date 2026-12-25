@@ -109,8 +109,8 @@ class UsageCostForecast:
             raise ValueError("expected two local histories")
         short = sorted({h for h in hs if h <= WEEK})
         long = sorted(set(hs) - set(short))
-        # The live routing ledger may retain a longer single-side history than
-        # the joint coverage. The evaluated first-day Analog uses that local prefix.
+        # The router's cost records may go back further on one side than the period both
+        # sides cover. The first-day paths (router.forecast_paths) use each side's longer history.
         native = rows if native_history is None else native_history
         laws, basis = _weekly_laws(self.router, rows, native, observed_from, now, short, n, seed)
         legacy = self.lifecycle.predict(rows, observed_from, now, long, n, seed) if long else None

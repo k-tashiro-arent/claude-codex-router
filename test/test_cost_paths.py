@@ -10,7 +10,7 @@ from usd_forecast.routing import interpolate_paths, quantile_paths  # noqa: E402
 
 
 class QuantilePathTests(unittest.TestCase):
-    def test_routebridge_reference_fixture(self):
+    def test_a_lower_later_marginal_carries_the_earlier_value_forward(self):
         paths = quantile_paths((300, 600), [[(4.0, 1.0)], [(2.0, 1.0)]], 128)
         self.assertEqual(paths, [[4.0, 4.0]] * 128)
 
@@ -23,7 +23,7 @@ class QuantilePathTests(unittest.TestCase):
 
     def test_first_observation_prior_produces_monotone_paths(self):
         horizons = (300.0, 18000.0, 86400.25)
-        # At installation the frozen artificial cohort provides the complete forecast.
+        # With no records yet, the artificial histories built into the package (synth23_world) give the whole forecast.
         law = UsageCostForecast(object()).predict([[], []], 10.0, 10.0, horizons)
         paths = quantile_paths(horizons, law["laws"][0], 64)
         self.assertTrue(any(path[-1] > 0 for path in paths))

@@ -7,7 +7,8 @@ from .calendar25_model import DAY
 from .forecast25 import UsageCostForecast as Incumbent
 from .paired26_model import laws
 
-# The frozen weight from research/usage-forecast-v11/simprior27-weight.json.
+# Share of the paired-interval forecast (paired26_model) in the mixture for an eligible horizon; the rest goes to
+# forecast25. A fixed value fitted on synthetic histories, not refit from the local records.
 WEIGHT = 0.7159588041923515
 
 

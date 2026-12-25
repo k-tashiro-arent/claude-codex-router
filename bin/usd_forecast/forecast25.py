@@ -12,7 +12,7 @@ _MAX_NATIVE_DRAWS = 8_000_000
 
 
 class SingletonRouter:
-    """Reuse a side's fit and keep the shipped singleton law with bounded draw storage."""
+    """Reuse a side's fit of the router's Analog forecast (router.py) for one horizon at a time, with a bound on the number of draws."""
 
     def __init__(self, router):
         self.router = router
