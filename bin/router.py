@@ -25,18 +25,15 @@ Limit amount (estimated per window at run time):
   (excluding time spent at the limit and time before the usage records start; no fixed span; not used if the growth is under 20%). If that is unavailable too, from the current window.
 Exhaust probability X (probability of reaching the limit before the window's next reset) = P(S ≥ limit × (1 − u/100)).
   S is the distribution of the cost that would be used from now until the reset if there were no limit (x = reset − now, in seconds; any length).
-  It is built as samples of what actually followed past points in time (Analog): for past starts s every 5 minutes back from now (up to 140 days),
-  the actual cost in [s, s + x); starts whose state was like now weigh more (state: decayed sums of the cost before the time, time constants
-  1 hour / 6 hours / 1 day / 7 days, and the time of day), and more recent starts weigh more (half weight after 14 days).
-  The kernel width is set so that about 1000 starts count (with short records, 30% of the starts). x longer than half of the records: the sum of
-  outcomes for half of the records drawn independently, as many as needed to cover x, scaled to x.
-  This is mixed with the distribution of all past outcomes (no state, no recency), whose share is 2 / (2 + n_b), n_b = (records' length) / x: when the
-  records hold few outcomes of length x, choosing among them by the state is unreliable.
-  Weekdays and days off are not assumed or classified. Nothing is learned from other users' records.
+  The lifecycle USD model uses both local cost streams. It uses reproducible synthetic references and recent spending at startup,
+  shifts from the recent day to the full prefix over hours 24 to 72, and uses eligible paired historical intervals with longer records.
+  With at least 28 days of history, horizons through 7 days use native first-day paths followed by historical spend increments.
+  Exhaust probability integrates the weighted marginal at the reset. Mature weekly contracts follow these weighted scenarios. Other contracts follow equal-ranked cumulative paths through
+  forecast anchors at resets, with monotone projection and linear interpolation to intermediate period boundaries.
   Held-back time is not used as it is: from the first read at or above 95% (U_HOLD) until the reset of that window,
   the inputs are replaced by use at the pace from the window start until that read (the use if there were no limit).
   A window with no cost to estimate from (no cost records on this machine for that side, or no limit in cost) gets X from its own usage growth instead:
-    the same forecast run on the window's usage growth (in %; the growth seen at the first read of a period is spread evenly back to the period start),
+    the historical Analog forecast run on the window's usage growth (in %; the growth seen at the first read of a period is spread evenly back to the period start),
     X = P(growth until the reset ≥ 100 − u). With a single read the growth is only the one spread evenly back to the period start, until reads accumulate.
   No X when the cost records are too short for a forecast, or the window's length is not known yet (no period read; the window is not used).
 
@@ -70,6 +67,7 @@ Usage:
   router.py now [--json] [--main claude|codex]   decide now (reads both and also adds them to the records). Exit code 0=both read 1=one side only 2=neither read
                                                  64=wrong argument or unknown command 70=stopped by an unexpected error
   router.py sample      reads both and adds them to the records; adds cost records from the conversation logs (the timer install.sh sets up calls it every 5 minutes)
+  router.py forecast-cost SECONDS [SECONDS ...]   predict cumulative USD per side from retained local records and prices, as weighted atoms in JSON
 """
 import bisect
 import datetime
@@ -80,12 +78,14 @@ import random
 import re
 import sys
 import time
+from itertools import chain
 
 USAGE = """claude-codex-router: pick Claude or Codex for the next task from the headroom of both usage limits.
 
 usage:
   router.py now [--json] [--main claude|codex]  decide now (reads both, also records). exit 0=both read 1=one side 2=neither
   router.py sample      read both and record; add cost rows from the conversation logs (the timer calls this every 5 min)
+  router.py forecast-cost SECONDS [SECONDS ...]   predict cumulative USD per side from local records and prices (JSON; no network or writes)
 
 now --json fields: pick, main, reason (full|guard|tie|leftover|leftover_prob|codex_unreadable|claude_unreadable|codex_not_logged_in|claude_not_logged_in|both_unreadable), tie,
   guard (main-side windows over guard_risk, when they sent the pick to the sub side), full (all windows at full, not model-scoped),
@@ -183,8 +183,12 @@ def load_prices(refresh=False):
 
 def price(model):
     """dict of USD per 1M tokens (in, out, cw5m, cw1h, cr). prices in config take precedence. None if not found."""
+    return _model_price(model, load_prices())
+
+
+def _model_price(model, d):
+    """Resolve a model's USD price from the given LiteLLM data and configuration."""
     ov = (CONFIG.get('prices') or {}).get(model or '')
-    d = load_prices()
     e = None
     for k in (model, 'anthropic/' + (model or ''), 'openai/' + (model or ''), (model or '')[:-9] if (model or '')[-9:-8] == '-' else None):
         v = d.get(k) if k else None
@@ -214,6 +218,10 @@ def cost_of(side, row):
     p = price(row.get('model'))
     if not p:
         return None
+    return _token_cost(side, row, p)
+
+
+def _token_cost(side, row, p):
     if side == 'claude':
         return (row.get('in', 0) * p['in'] + row.get('out', 0) * p['out'] + row.get('cw5m', 0) * p['cw5m']
                 + row.get('cw1h', 0) * p['cw1h'] + row.get('cr', 0) * p['cr']) / 1e6
@@ -394,7 +402,7 @@ def _sync_costs(full):
         ss = state.setdefault(side, {})
         have = {}
         if side == 'claude':
-            for x in read_jsonl(COST_LOG[side]):
+            for x in _iter_jsonl(COST_LOG[side]):
                 have[x.get('k')] = max(have.get(x.get('k'), -1), x.get('out', 0))
         new = []
         for path in _walk_jsonl(root):
@@ -442,7 +450,7 @@ def _sync_costs(full):
         usage += rows
         tp[name] = {'size': size, 'mtime': mtime, 'pos': pos}
     if usage and reread:
-        have = {(x['ts'], x['side'], x.get('r'), x.get('u')) for x in read_log()}   # by values, not by kind (imported rows may carry other kinds)
+        have = {(x['ts'], x['side'], x.get('r'), x.get('u')) for x in _iter_jsonl(USAGE_LOG)}   # imported rows may carry other kinds
         uniq = []
         for x in usage:
             k = (x['ts'], x['side'], x.get('r'), x.get('u'))
@@ -460,19 +468,23 @@ def _sync_costs(full):
     return added
 
 
-def read_jsonl(path):
-    out = []
+def _iter_jsonl(path, complete_only=False):
     try:
-        f = open(path)
+        f = open(path, 'rb' if complete_only else 'r')
     except OSError:
-        return out
+        return
     with f:
         for line in f:
+            if complete_only and not line.endswith(b'\n'):
+                break
             try:
-                out.append(json.loads(line))
+                yield json.loads(line)
             except ValueError:
                 continue
-    return out
+
+
+def read_jsonl(path):
+    return list(_iter_jsonl(path))
 
 
 def cost_events(side, scope_model=None):
@@ -509,13 +521,16 @@ class CostSeries:
     """Cost every 15 minutes (for the limit amount). x[i] = cost in [T0 + i·Q, T0 + (i+1)·Q). T0 is local midnight of the first day with a cost.
     cost_between sums the events themselves (not the slots), so that the cost of the last few minutes counts with the usage read now."""
 
-    def __init__(self, ev, t_end):
+    def __init__(self, ev, t_end, slots=True, history_start=None):
         self._ts, self._cum = [], [0.0]
         for t, c in sorted(e for e in ev if e[0] < t_end):
             self._ts.append(t)
             self._cum.append(self._cum[-1] + c)
-        d0 = datetime.datetime.fromtimestamp(ev[0][0] if ev else t_end).date()
+        first = history_start if history_start is not None else (ev[0][0] if ev else t_end)
+        d0 = datetime.datetime.fromtimestamp(first).date()
         self.T0 = time.mktime((d0.year, d0.month, d0.day, 0, 0, 0, 0, 0, -1))
+        if not slots:
+            return
         self.n = int((t_end - self.T0) // Q) + 1   # the last slot is the (partial) one containing t_end
         self.x = [0.0] * self.n
         for t, c in ev:
@@ -949,7 +964,7 @@ def win_label(win_min):
 class Series:
     """Holds the observations [(ts, u, r)] of one window, split into periods (one per reset)."""
 
-    def __init__(self, side, wid, win_min, samples, scoped=False, known=True, lo=None, hi=None, contiguous=None):
+    def __init__(self, side, wid, win_min, samples, scoped=False, known=True, lo=None, hi=None, contiguous=None, ordered=False):
         self.side, self.id, self.win_min, self.win, self.scoped, self.known = side, wid, win_min, win_min * 60, scoped, known
         self.lo, self.hi = (win_min, win_min) if lo is None else (lo, hi)    # the length is in [lo, hi] (min; hi inf: only a lower bound)
         self.contiguous = contiguous    # whether each period starts at the previous reset (True), later (False), or not known (None)
@@ -957,7 +972,8 @@ class Series:
         self.name = f'{side}-{wid}'
         # drop values (t >= r) from old sessions that keep reporting a period already reset. A new period starts at the first read after the previous
         # period's reset (periods_of); the reset may drift between the reads of one period (the latest is kept)
-        s = sorted((t, u, r) for t, u, r in samples if r and t < r)
+        valid = ((t, u, r) for t, u, r in samples if r and t < r)
+        s = valid if ordered else sorted(valid)
         clusters = []
         for t, u, r in s:
             if clusters and t < clusters[-1]['r']:
@@ -967,7 +983,7 @@ class Series:
             clusters.append({'r': r, 'pts': [(t, u)]})
         groups = []
         for c in clusters:
-            segs = clean_points(sorted(c['pts']))
+            segs = clean_points(c.pop('pts'))  # already ordered by time, then by usage
             groups.append({'r': c['r'], 'pts': segs[0]})
             for sg in segs[1:]:
                 if sg[0][1] > RESET_U:   # a change of the limit (clean_points): the period goes on, its usage on a new scale (ratio: new ÷ old)
@@ -1083,16 +1099,18 @@ def load_series(side, rows=None, until=None):
         by = _join_legacy({k: [(v[0], v[2], v) for v in smp] for k, smp in by.items()}, scoped)
         by = {k: [v[2] for v in smp] for k, smp in by.items()}
     out = {}
-    for k, smp in by.items():
+    for k in list(by):
+        smp = by.pop(k)
         smp.sort()
-        e = estimate_length(reads[k])
+        e = estimate_length(reads.pop(k))
         nw = named[k][1] if k in named else None
+        samples = ((t, u, r) for t, u, r, _ in smp)
         if k in meta:   # the length the API gave; periods for the contiguity only
-            out[k] = Series(side, k, meta[k], [v[:3] for v in smp], smp[-1][3], True, contiguous=e and e['contiguous'])
+            out[k] = Series(side, k, meta[k], samples, smp[-1][3], True, contiguous=e and e['contiguous'], ordered=True)
         elif nw and (not e or e['lo'] - 1e-9 <= nw <= e['hi'] + 1e-9):   # the length the name states, the reads agreeing
-            out[k] = Series(side, k, nw, [v[:3] for v in smp], smp[-1][3], True, contiguous=e and e['contiguous'])
+            out[k] = Series(side, k, nw, samples, smp[-1][3], True, contiguous=e and e['contiguous'], ordered=True)
         elif e:
-            out[k] = Series(side, k, e['len'], [v[:3] for v in smp], smp[-1][3], e['known'], e['lo'], e['hi'], e['contiguous'])
+            out[k] = Series(side, k, e['len'], samples, smp[-1][3], e['known'], e['lo'], e['hi'], e['contiguous'], ordered=True)
             if nw:
                 out[k].len_note = (f'{side}-{k}: the name states {win_label(nw)}, but the reads give '
                                    + (f'{e["lo"]:.0f}-{e["hi"]:.0f} min' if e['known'] else f'at least {e["lo"]:.0f} min') + '; the reads are used')
@@ -1115,6 +1133,41 @@ def record(rows, src='live'):
 
 def read_log():
     return read_jsonl(USAGE_LOG)
+
+
+class RoutingUsageLog:
+    """A repeatable in-memory snapshot of quota reads. Window metadata repeats across reads."""
+
+    def __init__(self, until):
+        import struct
+        self.record = struct.Struct('=Iddd')
+        self.samples = bytearray()
+        self.windows = []
+        fields = ('side', 'id', 'tp', 'win', 'nwin', 'place', 'scoped', 'src')
+        indices = {}
+        for row in _iter_jsonl(USAGE_LOG, complete_only=True):
+            if not isinstance(row, dict) or row.get('side') not in ('claude', 'codex'):
+                continue
+            stamp, usage, reset = row.get('ts'), row.get('u'), row.get('r')
+            if not _finite_number(stamp) or stamp > until:
+                continue
+            if not _finite_number(usage) and (usage is not None or reset):
+                continue
+            if reset is not None and not _finite_number(reset):
+                continue
+            key = tuple(row.get(k) for k in fields)
+            try:
+                index = indices.get(key)
+            except TypeError:  # malformed window identifiers in a retained record
+                continue
+            if index is None:
+                index = indices[key] = len(self.windows)
+                self.windows.append({k: v for k, v in zip(fields, key) if v is not None})
+            self.samples.extend(self.record.pack(index, stamp, math.nan if usage is None else usage, math.nan if reset is None else reset))
+
+    def __iter__(self):
+        for index, stamp, usage, reset in self.record.iter_unpack(self.samples):
+            yield dict(self.windows[index], ts=stamp, u=None if math.isnan(usage) else usage, r=None if math.isnan(reset) else reset)
 
 
 # ---- limit amount and exhaust probability ----
@@ -1200,7 +1253,7 @@ def leftover_points(wins, t):
     return sorted(p for p in pts if p > t)
 
 
-def contract_leftover(wins, paths, t):
+def contract_leftover(wins, paths, t, points=None):
     """Expected cost ($) the side's contract leaves unused although it could be used, until T = leftover_horizon(wins).
     For each forecast path (the use without a limit, cumulated at leftover_points): between those points, the use actually possible is the path's use cut
     by every window's remaining amount in its period at that time (the current period: what remains now; each later period that starts before T: the whole
@@ -1210,7 +1263,7 @@ def contract_leftover(wins, paths, t):
     wins: [{'m': remaining $, 'L': limit $, 'r': reset, 'len': length min, 'lo', 'hi'}]; paths: [[cumulated use at each of leftover_points]]."""
     if not wins or not paths:
         return None
-    pts = leftover_points(wins, t)
+    pts = leftover_points(wins, t) if points is None else points
 
     def period(w, a):
         return 0 if a < w['r'] else 1 + int((a - w['r']) // (w['len'] * 60))
@@ -1241,28 +1294,139 @@ def contract_leftover(wins, paths, t):
     return tot / len(paths)
 
 
+MAX_CONTRACT_POINTS = 1024
+EXTRA_COST_KNOTS = 40
+MAX_FALLBACK_DRAWS = 2_000_000
+
+
+def _contract_points(wins, t):
+    """Bound the number of future periods scored for an externally supplied set of windows."""
+    end = leftover_horizon(wins)
+    for w in wins:
+        step, begin = w['len'] * 60, w['r']
+        if not math.isfinite(step) or step <= 0 or begin + step == begin or (end - begin) / step >= MAX_CONTRACT_POINTS:
+            return []
+    points = leftover_points(wins, t)
+    return points if len(points) <= MAX_CONTRACT_POINTS else []
+
+
+def _cost_knots(resets, points):
+    """Keep every current reset and terminal, filling in evenly spaced contract boundaries."""
+    fixed = set(resets)
+    if points:
+        fixed.add(points[-1])
+        extra = [p for p in points[:-1] if p not in fixed]
+        if len(extra) > EXTRA_COST_KNOTS:
+            extra = [extra[i * len(extra) // (EXTRA_COST_KNOTS + 1)] for i in range(1, EXTRA_COST_KNOTS + 1)]
+        fixed.update(extra)
+    return fixed
+
+
+def _analog_within_budget(ev, t, offsets, n, paths=False):
+    if not ev or not offsets:
+        return True
+    span = min(t - ev[0][0], FC_SPAN)
+    width = FC_GRID * int(span // FC_GRID) / 2
+    if width <= 0:
+        return True
+    if paths:
+        return max(offsets) / width * len(offsets) * n <= MAX_FALLBACK_DRAWS
+    return sum(max(1, h / width) for h in offsets) * n <= MAX_FALLBACK_DRAWS
+
+
+def _usd_window_forecast(prepared, starts, t, n, aux, notes):
+    sides = ('claude', 'codex')
+    requirements, knots = {}, set()
+    for side in sides:
+        ev, need, need_u = prepared[side]
+        resets = sorted({offset for _, offset, _ in need})
+        wins, points = [], []
+        if need and not need_u:
+            wins = [{'m': m, 'L': st['limit_usd'], 'r': st['r'], 'len': st['win'], 'lo': st['win_lo'],
+                     'hi': st['win_hi'] if st['win_hi'] is not None else math.inf} for st, _, m in need]
+            points = _contract_points(wins, t)
+            if not points:
+                notes.append(f'{side}: expected leftover unavailable within the contract-period budget')
+        side_knots = _cost_knots(resets, [p - t for p in points])
+        knots.update(side_knots)
+        requirements[side] = (resets, wins, points, side_knots)
+
+    left = {side: None for side in sides}
+    if not knots:
+        return left
+    horizons = sorted(knots)
+    start = max((epoch for epoch, _ in starts.values() if epoch is not None), default=t)
+    try:
+        from usd_forecast.routing import interpolate_paths, spend_paths
+        result = _predict_usd([prepared[side][0] for side in sides], start, t, horizons, n)
+    except (ValueError, OverflowError) as exc:
+        result = None
+        notes.append(f'USD forecast: {exc}; using the historical forecast where available')
+    indices = {h: i for i, h in enumerate(horizons)}
+    for side_index, side in enumerate(sides):
+        ev, need, _ = prepared[side]
+        resets, wins, points, side_knots = requirements[side]
+        offsets = [p - t for p in points]
+        if not need:
+            continue
+        if result is None:
+            samples = dict(zip(resets, forecast(ev, t, resets, n=n))) if _analog_within_budget(ev, t, resets, n) else {}
+            for st, offset, remain in need:
+                st['forecast_model'] = 'analog_cost_fallback'
+                st['remain_usd'] = remain
+                s = samples.get(offset)
+                if s:
+                    st['X'] = sum(v >= remain for v in s) / len(s)
+                else:
+                    st['note'] = 'historical cost forecast unavailable within the available records or forecast budget'
+            if points and all(st['X'] is not None for st, _, _ in need) and _analog_within_budget(ev, t, offsets, n, paths=True):
+                left[side] = contract_leftover(wins, forecast_paths(ev, t, offsets, n=n), t, points)
+            continue
+
+        laws, basis = result['laws'][side_index], result['basis'][side_index]
+        models = result.get('models', ['life36'] * len(horizons))
+        for st, offset, remain in need:
+            i = indices[offset]
+            st.update(remain_usd=remain, X=min(1.0, math.fsum(p for usd, p in laws[i] if usd >= remain)),
+                      forecast_model=models[i], forecast_basis=basis[i])
+        if points:
+            xs = sorted(side_knots)
+            paths = spend_paths(xs, [laws[indices[x]] for x in xs], [models[indices[x]] for x in xs], n)
+            left[side] = contract_leftover(wins, interpolate_paths(xs, paths, offsets), t, points)
+        if aux is not None:
+            aux[side]['observed_from'] = start
+    return left
+
+
 def window_states(rows, t, log=None, n=N_SAMP, aux=None):
     """From the current reads rows, the state of each window {name: {...}} (per side), notes, and the expected leftover ($) of each side's contract
     (contract_leftover; None when some window of the side has no limit in cost or its forecast is missing).
     aux (a dict, optional) receives the forecast inputs: aux[side] = {'cost': the cost events used, 'usage': {window name: the usage events used}}."""
-    log = read_log() if log is None else log
     notes = []
     out = {'claude': {}, 'codex': {}}
-    left = {'claude': None, 'codex': None}
+    if not rows:
+        return out, notes, {'claude': None, 'codex': None}
+    log = RoutingUsageLog(t) if log is None else log
+    starts = _forecast_cost_starts(t, log)
+    model_prices = {}
+    prepared = {}
     for side in ('claude', 'codex'):
         rs = [x for x in rows if x['side'] == side]
-        if not rs:
-            continue
-        ev, miss = cost_events(side)
-        if miss:
+        ev, miss, _, starts[side], cost_first = _forecast_cost_history(side, t, starts[side], None, model_prices)
+        ev.sort()
+        if miss and rs:
             notes.append(f'{side}: models without a price counted as 0 ({", ".join(miss)})')
-        cs_ = CostSeries(ev, t) if ev else None
-        if cs_ is None:
+        cs_ = CostSeries(ev, t, slots=False, history_start=cost_first) if cost_first is not None and rs else None
+        if cs_ is None and rs:
             notes.append(f'{side}: no cost records on this machine; exhaust probability from usage growth')
+        if not ev and not rs:
+            prepared[side] = ([], [], [])
+            continue
         cur = [{**x, 'ts': x.get('ts') or int(t)} for x in rs if not x.get('cached')]   # the current reads count for the length too
-        sers = load_series(side, log + cur)
+        sers = load_series(side, chain(log, cur))
         held = held_back(sers.values(), t)
-        ev_in = unheld([e for e in ev if e[0] < t], held)
+        ev_in = unheld(ev, held)
+        del ev
         if aux is not None:
             aux[side] = {'cost': ev_in, 'usage': {}}
         need, need_u = [], []
@@ -1307,33 +1471,24 @@ def window_states(rows, t, log=None, n=N_SAMP, aux=None):
                 need_u.append((st, x))
             else:
                 need.append((st, r - t, L * (1 - u / 100)))
-        if need:
-            xs = sorted({xx for _, xx, _ in need})
-            smp = dict(zip(xs, forecast(ev_in, t, xs, n=n)))
-            for st, xx, m in need:
-                s = smp[xx]
-                st['remain_usd'] = m
-                if not s:
-                    st['note'] = 'cost records too short for an exhaust probability'
-                    continue
-                st['X'] = sum(1 for v in s if v >= m) / len(s)
-            if not need_u and all(st['X'] is not None for st, _, _ in need):
-                wins = [{'m': m, 'L': st['limit_usd'], 'r': st['r'], 'len': st['win'], 'lo': st['win_lo'],
-                         'hi': st['win_hi'] if st['win_hi'] is not None else math.inf} for st, _, m in need]
-                pts = leftover_points(wins, t)
-                paths = forecast_paths(ev_in, t, [p - t for p in pts], n=n)
-                left[side] = contract_leftover(wins, paths, t)
+        prepared[side] = (ev_in, need, need_u)
+        del cs_, sers
+        ser = None
         # windows with no cost to estimate from: the same forecast on the window's own usage growth (limit 100%). The current read is included even if not yet recorded
         for st, x in need_u:
-            ser = load_series(side, log + [{**x, 'ts': x.get('ts') or int(t), 'r': st['r'], 'u': st['u'], 'win': st['win'] if side == 'codex' else None}]).get(row_id(x))
+            ser = load_series(side, chain(log, [{**x, 'ts': x.get('ts') or int(t), 'r': st['r'], 'u': st['u'],
+                                                 'win': st['win'] if side == 'codex' else None}])).get(row_id(x))
             ue = unheld([(min(a, t - 1), v) for a, v in usage_events(ser, t)], held)      # growth seen at the read now happened before now
             if aux is not None:
                 aux[side]['usage'][f'{side}-{row_id(x)}'] = ue
-            s = forecast(ue, t, [st['r'] - t], n=n)[0]
-            st['basis'], st['remain_pct'] = 'usage', 100.0 - st['u']
+            offsets = [st['r'] - t]
+            s = forecast(ue, t, offsets, n=n)[0] if _analog_within_budget(ue, t, offsets, n) else None
+            st['basis'], st['remain_pct'], st['forecast_model'] = 'usage', 100.0 - st['u'], 'analog_usage'
             if s:
                 st['X'] = sum(1 for v in s if v >= st['remain_pct']) / len(s)
-    return out, notes, left
+        ser = None
+    del log, model_prices
+    return out, notes, _usd_window_forecast(prepared, starts, t, n, aux, notes)
 
 
 def decide_states(states, main=MAIN, guard=GUARD_RISK, default=TIE_DEFAULT, left_usd=None):
@@ -1605,7 +1760,7 @@ def read_codex(t, timeout=15, notes=None):
 
 def recent_rows(side, t, max_age=RECENT_MAX_AGE):
     """The latest read of side in the records (within max_age seconds of t). [] if there is none."""
-    rows = [x for x in read_log() if x.get('side') == side and x.get('src') == 'live' and t - max_age <= x['ts'] <= t]
+    rows = [x for x in _iter_jsonl(USAGE_LOG) if x.get('side') == side and x.get('src') == 'live' and t - max_age <= x['ts'] <= t]
     if not rows:
         return []
     last = max(x['ts'] for x in rows)
@@ -1614,8 +1769,8 @@ def recent_rows(side, t, max_age=RECENT_MAX_AGE):
 
 def last_read(side, log=None):
     """Time of the latest read of side by this tool in the records (None if there is none)."""
-    ts = [x['ts'] for x in (read_log() if log is None else log) if x.get('side') == side and x.get('src') == 'live']
-    return max(ts) if ts else None
+    rows = _iter_jsonl(USAGE_LOG) if log is None else log
+    return max((x['ts'] for x in rows if x.get('side') == side and x.get('src') == 'live'), default=None)
 
 
 def login_state(side, e, t, log=None):
@@ -1781,12 +1936,13 @@ FC_STEPS = 100   # each window's period is cut into this many steps (from the re
 def forecast_data(rows, t, log=None, n=N_SAMP):
     """{'t', 'n', 'windows': {name: {...}}, 'notes'} for every window window_states forecasts (not model-scoped, length known). For each window: its state
     (u, r, win, limit_usd, basis), the step times after t ('ts') and n paths of the usage (%) at those times ('paths', None when the records are too short).
-    A path is u + 100 × use ÷ limit, the use forecast in cost along one past start (forecast_paths with the horizon at the window's reset); a window
-    without a limit in cost (basis usage) is forecast on its own usage growth, u + growth. Usage beyond 100 is kept (the use if there were no limit)."""
+    A path is u + 100 × use ÷ limit, forecasting the USD distribution at each displayed horizon; a window without a limit in cost (basis usage) is forecast on its
+    own usage growth, u + growth. Usage beyond 100 is kept (the use if there were no limit)."""
     aux = {}
     states, notes, _ = window_states(rows, t, log=log, n=n, aux=aux)
+    histories = [aux.get(side, {}).get('cost', []) for side in ('claude', 'codex')]
     out = {}
-    for side in ('claude', 'codex'):
+    for side_index, side in enumerate(('claude', 'codex')):
         for name, st in states[side].items():
             if st.get('scoped') or not st.get('win') or (st.get('limit_usd') is None and st.get('basis') != 'usage'):
                 continue
@@ -1796,11 +1952,28 @@ def forecast_data(rows, t, log=None, n=N_SAMP):
                 ev, scale = aux[side]['usage'].get(name), 1.0
             else:
                 ev, scale = aux[side]['cost'], 100.0 / st['limit_usd']
-            paths = forecast_paths(ev, t, [p - t for p in ts], n=n) if ts and ev else None
+            offsets = [p - t for p in ts]
+            models = []
+            if st.get('forecast_model') in ('life36', 'prefix_week'):
+                from usd_forecast.routing import spend_paths
+                # One window at a time keeps the number of requested horizons bounded by FC_STEPS.
+                try:
+                    result = _predict_usd(histories, aux[side]['observed_from'], t, offsets, n)
+                    models = result.get('models', ['life36'] * len(offsets))
+                    paths = spend_paths(offsets, result['laws'][side_index], models, n)
+                    del result
+                except (ValueError, OverflowError) as exc:
+                    paths = None
+                    notes.append(f'{name}: display forecast unavailable: {exc}')
+            else:
+                paths = forecast_paths(ev, t, offsets, n=n) if ts and ev and _analog_within_budget(ev, t, offsets, n, paths=True) else None
             out[name] = {'side': side, 'u': st['u'], 'r': int(st['r']), 'win': st['win'], 'win_known': st.get('win_known', True),
                          'win_lo': st.get('win_lo'), 'win_hi': st.get('win_hi'), 'basis': st.get('basis', 'cost'), 'limit_usd': st.get('limit_usd'),
+                         'forecast_model': st.get('forecast_model'), 'forecast_basis': st.get('forecast_basis'),
                          'step_s': step, 'ts': [round(p, 1) for p in ts],
                          'paths': [[round(st['u'] + v * scale, 3) for v in path] for path in paths] if paths else None}
+            if len(set(models)) > 1:
+                out[name]['models_by_time'] = models
     return {'t': int(t), 'n': n, 'windows': out, 'notes': notes}
 
 
@@ -1819,6 +1992,143 @@ EXIT_USAGE = 64     # a wrong argument or an unknown command (fix the call)
 EXIT_FAILURE = 70   # stopped by an unexpected error (a fault; see the traceback)
 
 
+def _finite_number(value):
+    return type(value) in (int, float) and -sys.float_info.max <= value <= sys.float_info.max
+
+
+def _forecast_cost_rows(side, t):
+    tokens = ('in', 'out', 'cw5m', 'cw1h', 'cr') if side == 'claude' else ('in', 'out', 'cached')
+    for row in _iter_jsonl(COST_LOG[side], complete_only=True):
+        if not isinstance(row, dict):
+            continue
+        stamp, model = row.get('ts'), row.get('model')
+        if not _finite_number(stamp) or not 0 <= stamp < t:
+            continue
+        if (model is not None and not isinstance(model, str)) or not isinstance(row.get('k'), str):
+            continue
+        if all(_finite_number(row.get(key, 0)) for key in tokens):
+            yield row
+
+
+def _forecast_price_cache():
+    """Read the same cached prices as now, with no network fallback."""
+    try:
+        with open(PRICE_FILE) as f:
+            prices = json.load(f)
+    except FileNotFoundError:
+        return {}, 'missing'
+    except (OSError, ValueError):
+        return {}, 'unreadable'
+    if not isinstance(prices, dict):
+        return {}, 'unreadable'
+    return prices, 'cached'
+
+
+def _forecast_cost_starts(t, rows=None):
+    starts = {side: (None, 'none') for side in COST_LOG}
+    for row in rows if rows is not None else _iter_jsonl(USAGE_LOG, complete_only=True):
+        if not isinstance(row, dict) or row.get('side') not in ('claude', 'codex'):
+            continue
+        side, stamp = row['side'], row.get('ts')
+        if not _finite_number(stamp) or not 0 <= stamp < t:
+            continue
+        previous, _ = starts[side]
+        if ((previous is None or stamp < previous) and _finite_number(row.get('u'))
+                and (row.get('r') is None or _finite_number(row.get('r')))):
+            starts[side] = (stamp, 'usage_log')
+    return starts
+
+
+def _forecast_cost_history(side, t, start, prices, model_prices):
+    """Find retained coverage and keep the same per-response deduplication as cost_events."""
+    best = {}
+    for row in _forecast_cost_rows(side, t):
+        key, stamp = row['k'], row['ts']
+        if start[0] is None or stamp < start[0]:
+            start = (stamp, 'cost_log')
+        output = row.get('out', 0)
+        if side == 'claude' and key in best and output <= best[key][0]:
+            continue
+        model = row.get('model')
+        if model is not None:
+            model = sys.intern(model)
+        if model not in model_prices:
+            try:
+                p = _model_price(model, load_prices() if prices is None else prices)
+                model_prices[model] = p if p and all(_finite_number(v) and v >= 0 for v in p.values()) else None
+            except (TypeError, ValueError, OverflowError):
+                model_prices[model] = None
+        p = model_prices[model]
+        best[key] = (output, stamp, model, _token_cost(side, row, p) if p else None)
+
+    events, missing, invalid, first = [], {}, [], None
+    for _, stamp, model, cost in best.values():
+        if first is None or stamp < first:
+            first = stamp
+        if model == '<synthetic>':  # Claude Code responses written locally without a model call
+            continue
+        if cost is None:
+            label = model or '(no model recorded)'
+            missing[label] = max(stamp, missing.get(label, stamp))
+        elif math.isfinite(cost) and cost >= 0:
+            events.append((stamp, cost))
+        else:
+            invalid.append(stamp)
+    return events, missing, invalid, start, first
+
+
+def _predict_usd(histories, start, t, horizons, n):
+    # Lazy imports in the forecast package must also preserve a read-only invocation.
+    bytecode = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        from usd_forecast import UsageCostForecast
+        return UsageCostForecast(sys.modules[__name__]).predict(histories, start, t, horizons, n=n,
+                                                               native_history=[sorted(side) for side in histories])
+    finally:
+        sys.dont_write_bytecode = bytecode
+
+
+def forecast_cost(t, horizons):
+    """Return weighted, side-specific cumulative USD distributions for the requested seconds."""
+    sides = ('claude', 'codex')
+    prices, cache = _forecast_price_cache()
+    starts = _forecast_cost_starts(t)
+    model_prices, events, missing, invalid = {}, {}, {}, {}
+    for side in sides:
+        events[side], missing[side], invalid[side], starts[side], _ = _forecast_cost_history(side, t, starts[side], prices, model_prices)
+    known = [start for start, _ in starts.values() if start is not None]
+    start = max(known, default=t)
+    observation_basis = ('no_retained_observations', 'one_side_retained_observations', 'both_sides_retained_observations')[len(known)]
+    histories = [[event for event in events.pop(side) if start <= event[0]] for side in sides]
+    del prices, model_prices
+    result = _predict_usd(histories, start, t, horizons, N_SAMP)
+    models = result.get('models', ['life36'] * len(horizons))
+    by_side = {}
+    for i, side in enumerate(sides):
+        by_side[side] = {
+            'observed_from': starts[side][0],
+            'observation_start_basis': starts[side][1],
+            'known_price_events': len(histories[i]),
+            'missing_prices': sorted(model for model, stamp in missing[side].items() if start <= stamp),
+            'invalid_cost_events': sum(start <= stamp for stamp in invalid[side]),
+            'forecasts': [
+                {'horizon_seconds': h, 'model': model, 'basis': basis, 'atoms': atoms}
+                for h, model, basis, atoms in zip(result['horizons'], models, result['basis'][i], result['laws'][i])
+            ],
+        }
+    return {
+        'model': models[0] if len(set(models)) == 1 else 'mixed',
+        'origin': t,
+        'observed_from': start,
+        'observation_start_basis': observation_basis,
+        'currency': 'USD',
+        'price_cache': cache,
+        'sides': by_side,
+        'model_metadata': {k: v for k, v in result.items() if k not in ('horizons', 'basis', 'laws', 'models')},
+    }
+
+
 def _arg(name):
     a = sys.argv
     return a[a.index(name) + 1] if name in a and a.index(name) + 1 < len(a) else None
@@ -1826,6 +2136,21 @@ def _arg(name):
 
 def main():
     cmd = sys.argv[1] if len(sys.argv) > 1 else ''
+    if cmd == 'forecast-cost':
+        try:
+            horizons = tuple(float(arg) for arg in sys.argv[2:])
+            if not horizons or any(not math.isfinite(h) or h < 0 for h in horizons):
+                raise ValueError
+        except (OverflowError, ValueError):
+            print('forecast-cost requires one or more finite, nonnegative horizons in seconds', file=sys.stderr)
+            sys.exit(EXIT_USAGE)
+        try:
+            res = forecast_cost(time.time(), horizons)
+        except ValueError as e:
+            print(f'forecast-cost: {e}', file=sys.stderr)
+            sys.exit(EXIT_USAGE)
+        print(json.dumps(res, allow_nan=False, separators=(',', ':')))
+        return
     if cmd == 'now':
         m = _arg('--main') or MAIN
         if m not in ('claude', 'codex'):

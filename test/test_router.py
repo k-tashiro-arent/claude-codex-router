@@ -5,10 +5,12 @@ import math
 import os
 import random
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 os.environ['TZ'] = 'Asia/Tokyo'
 time.tzset()
@@ -126,6 +128,122 @@ class PriceTests(TempDirCase):
             route.PRICE_URL = saved
         self.assertEqual(len(d), 150)
         self.assertTrue(os.path.exists(route.PRICE_FILE))
+
+
+class ForecastCostTests(TempDirCase):
+    def run_forecast_cli(self, *seconds):
+        env = dict(os.environ, CLAUDE_CODEX_ROUTER_DIR=self.d, CLAUDE_CODEX_ROUTER_PRICE_URL='file:///missing-prices.json')
+        return subprocess.run([sys.executable, route.__file__, 'forecast-cost', *seconds],
+                              env=env, capture_output=True, text=True, check=False)
+
+    def assert_laws(self, data, horizons):
+        self.assertEqual(data['model'], 'life36')
+        self.assertEqual(data['currency'], 'USD')
+        for side in ('claude', 'codex'):
+            values = data['sides'][side]['forecasts']
+            self.assertEqual([x['horizon_seconds'] for x in values], list(horizons))
+            for value in values:
+                self.assertTrue(value['basis'])
+                atoms = value['atoms']
+                self.assertAlmostEqual(math.fsum(p for _, p in atoms), 1)
+                self.assertTrue(all(math.isfinite(x) and x >= 0 and p >= 0 for x, p in atoms))
+                if value['horizon_seconds'] == 0:
+                    self.assertTrue(all(x == 0 for x, _ in atoms))
+
+    def test_no_history_returns_laws_without_creating_files(self):
+        with open(route.VERSION_FILE, 'w') as f:
+            f.write('version')
+        os.utime(route.VERSION_FILE, (1, 1))
+        args = ('0', '441.25', '612003.5', '441.25')
+        result = self.run_forecast_cli(*args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        data = json.loads(result.stdout)
+        self.assert_laws(data, tuple(map(float, args)))
+        self.assertEqual(data['observed_from'], data['origin'])
+        self.assertEqual(data['observation_start_basis'], 'no_retained_observations')
+        self.assertEqual(data['price_cache'], 'missing')
+        for side in data['sides'].values():
+            self.assertIsNone(side['observed_from'])
+            self.assertEqual(side['observation_start_basis'], 'none')
+            self.assertEqual(side['known_price_events'], 0)
+        self.assertEqual(os.listdir(self.d), ['.version'])
+
+    def test_cli_rejects_invalid_horizons(self):
+        for args in ((), ('-1',), ('nan',), ('inf',), ('240', 'invalid')):
+            with self.subTest(args=args):
+                result = self.run_forecast_cli(*args)
+                self.assertEqual(result.returncode, route.EXIT_USAGE)
+                self.assertIn('finite, nonnegative horizons', result.stderr)
+                self.assertEqual(result.stdout, '')
+
+    def test_cold_complete_local_prefix_and_config_price_overrides(self):
+        t = at('2026-10-06T12:00')
+        route.CONFIG['prices'] = {'local-codex': {'in': 2, 'out': 10}}
+        self.write_costs('claude', [
+            {'k': 'earlier', 'ts': t - 6 * H, 'model': 'outside-overlap', 'in': 100},
+            {'k': 'message', 'ts': t - 5 * H, 'model': 'missing-first', 'out': 1},
+            {'k': 'message', 'ts': t - 2 * H, 'model': 'claude-opus-5-5', 'out': 10},
+            {'k': 'message', 'ts': t - H, 'model': 'missing-equal', 'out': 10},
+            {'k': 'message', 'ts': t, 'model': 'missing-future', 'out': 20},
+            {'k': 'unpriced', 'ts': t - 1, 'model': 'missing-claude', 'out': 1},
+            {'k': 'local', 'ts': t - 1, 'model': '<synthetic>', 'out': 0},
+            {'k': ['malformed-key'], 'ts': t - 1, 'model': 'malformed', 'out': 1},
+        ])
+        self.write_costs('codex', [
+            {'k': 'session', 'ts': t - 3 * H, 'model': 'missing-overwritten', 'out': 9},
+            {'k': 'session', 'ts': t - H, 'model': 'local-codex', 'out': 1},
+            {'k': 'session', 'ts': t + 1, 'model': 'missing-future', 'out': 10},
+            {'k': 'unknown', 'ts': t - 2, 'out': 1},
+            {'k': 'invalid', 'ts': t - 2, 'model': 'local-codex', 'out': -1},
+        ])
+        with open(route.PRICE_FILE, 'w') as f:
+            json.dump(PRICES, f)
+        with open(route.USAGE_LOG, 'w') as f:
+            for side, stamp in (('codex', t - 4 * H), ('claude', t + H)):
+                f.write(json.dumps({'ts': stamp, 'side': side, 'u': 0, 'r': t + H}) + '\n')
+        with open(route.COST_LOG['codex'], 'a') as f:
+            # An append still in progress must not override the last complete JSONL record.
+            f.write(json.dumps({'k': 'session', 'ts': t - 1, 'model': 'missing-uncommitted', 'out': 10}))
+        hs = (300.5, 0, 37 * 60 + .25, 300.5)
+        res = route.forecast_cost(t, hs)
+        self.assert_laws(res, hs)
+        self.assertEqual(res['price_cache'], 'cached')
+        self.assertEqual(res['observed_from'], t - 4 * H)
+        self.assertEqual(res['observation_start_basis'], 'both_sides_retained_observations')
+        claude, codex = (res['sides'][s] for s in ('claude', 'codex'))
+        self.assertEqual((claude['observed_from'], codex['observed_from']), (t - 6 * H, t - 4 * H))
+        self.assertEqual((claude['observation_start_basis'], codex['observation_start_basis']), ('cost_log', 'usage_log'))
+        self.assertEqual((claude['known_price_events'], codex['known_price_events']), (1, 1))
+        self.assertEqual((claude['missing_prices'], codex['missing_prices']), (['missing-claude'], ['(no model recorded)']))
+        self.assertEqual((claude['invalid_cost_events'], codex['invalid_cost_events']), (0, 1))
+        self.assertEqual(claude['forecasts'][0], claude['forecasts'][-1])
+        self.assertEqual(codex['forecasts'][0], codex['forecasts'][-1])
+
+    def test_mature_selected_side_with_no_evidence_on_other_side(self):
+        t = at('2026-10-26T12:00')
+        route.CONFIG['prices'] = {'local': {'in': 2}}
+        self.write_costs('codex', [{'k': str(day), 'ts': t - day * D, 'model': 'local', 'in': 1000 * day} for day in range(1, 19)])
+        h = 36 * H + 0.5
+        res = route.forecast_cost(t, (h,))
+        self.assert_laws(res, (h,))
+        self.assertEqual(res['observed_from'], t - 18 * D)
+        self.assertEqual(res['observation_start_basis'], 'one_side_retained_observations')
+        claude, codex = (res['sides'][s] for s in ('claude', 'codex'))
+        self.assertIsNone(claude['observed_from'])
+        self.assertEqual(claude['known_price_events'], 0)
+        self.assertEqual(codex['known_price_events'], 18)
+        self.assertEqual(codex['missing_prices'], [])
+        self.assertTrue(any(x > 0 for x, _ in codex['forecasts'][0]['atoms']))
+
+    def test_mature_cli_rejects_unbounded_work(self):
+        t = time.time()
+        self.write_costs('codex', [{'k': 'first', 'ts': t - 10 * D, 'model': 'local', 'in': 10000}])
+        with open(os.path.join(self.d, 'config.json'), 'w') as f:
+            json.dump({'prices': {'local': {'in': 2}}}, f)
+        result = self.run_forecast_cli('1e100')
+        self.assertEqual(result.returncode, route.EXIT_USAGE)
+        self.assertIn('budget', result.stderr)
+        self.assertEqual(result.stdout, '')
 
 
 class CostLogTests(TempDirCase):
@@ -988,6 +1106,48 @@ def bracket(kind, r, length_min, side='claude'):
 
 
 class WindowStateTests(TempDirCase):
+    def test_decide_now_uses_life36_exhaust_probability_for_guard(self):
+        t = at('2026-10-07 12:00')
+        self.write_costs('claude', [
+            {'k': str(i), 'ts': t - (10 - i) * 300, 'model': 'claude-opus-5-5', 'out': 50000}
+            for i in range(10)
+        ])
+        rows = [
+            {'side': 'claude', 'id': 'session', 'ts': t, 'nwin': 300, 'u': 50, 'r': t + H},
+            {'side': 'codex', 'id': '5h', 'ts': t, 'win': 300, 'u': 90, 'r': t + H},
+        ]
+        with patch.object(route, 'read_both', return_value=(rows, [], [])), patch.object(route, 'sync_costs', return_value={}):
+            result, code = route.decide_now(t, 'claude')
+        self.assertEqual(code, 0)
+        claude = result['windows']['claude-session']
+        codex = result['windows']['codex-5h']
+        self.assertEqual(claude['forecast_model'], 'life36')
+        self.assertLess(claude['X'], route.GUARD_RISK)
+        self.assertEqual(codex['forecast_model'], 'analog_usage')
+        self.assertEqual((result['pick'], result['reason']), ('claude', 'leftover_prob'))
+        ev, _ = route.cost_events('claude')
+        old, = route.forecast(ev, t, [H])
+        historical = sum(x >= claude['remain_usd'] for x in old) / len(old)
+        self.assertGreater(historical, route.GUARD_RISK)
+        states = {'claude': {'claude-session': dict(claude, X=historical)}, 'codex': {'codex-5h': codex}}
+        pick, reason = route.decide_states(states, 'claude')
+        self.assertEqual((pick, reason['stage']), ('codex', 'guard'))
+
+    def test_cost_forecast_budget_degrades_to_historical_analog(self):
+        t = at('2026-10-07 12:00')
+        self.write_costs('codex', [{'k': 'a', 'ts': t - 5 * H, 'model': 'gpt-6.1-sol', 'out': 125000}])
+        rows = [{'side': 'codex', 'id': '7d', 'win': 10080, 'u': 30, 'r': t + D}]
+        with patch.object(route, '_predict_usd', side_effect=ValueError('forecast exceeds test budget')):
+            states, notes, left = route.window_states(rows, t, log=[], n=20)
+            display = route.forecast_data(rows, t, log=[], n=20)
+        state = states['codex']['codex-7d']
+        self.assertEqual(state['forecast_model'], 'analog_cost_fallback')
+        self.assertIsNotNone(state['X'])
+        self.assertIsNotNone(left['codex'])
+        self.assertTrue(any('forecast exceeds test budget' in note for note in notes))
+        self.assertEqual(display['windows']['codex-7d']['forecast_model'], state['forecast_model'])
+        self.assertEqual(len(display['windows']['codex-7d']['paths']), 20)
+
     def test_probability_from_cost_and_usage(self):
         t = at('2026-10-07 12:00')
         # $10 per hour ($2.5 per 15 minutes) from 9:00 to 18:00 every day for 21 days. The 7-day window grows 1% per hour (limit $1,000)
@@ -1101,6 +1261,30 @@ class WindowStateTests(TempDirCase):
 
 
 class ForecastDataTests(TempDirCase):
+    def test_weekly_only_chart_forecasts_each_horizon_for_both_sides(self):
+        t = at('2026-10-07 12:00')
+        reset = t + D
+        windows = [('claude', 'weekly_all', 'claude-opus-5-5'), ('codex', '7d', 'gpt-6.1-sol')]
+        live, log = [], []
+        for side, name, model in windows:
+            self.write_costs(side, [{'k': 'a', 'ts': t - H, 'model': model, 'out': 125000}])
+            live.append({'side': side, 'id': name, 'win': 10080, 'u': 30, 'r': reset})
+            log.extend(bracket(name, reset, 10080, side))
+
+        # The terminal total alone cannot reveal a burst halfway through the day.
+        def predict(events, start, origin, offsets, n):
+            return {'laws': [[[((s + 1) * 2.0 if h >= D / 2 else 0.0, 1.0)] for h in offsets] for s in range(2)],
+                    'basis': [['test'] * len(offsets) for _ in range(2)]}
+
+        with patch.object(route, '_predict_usd', side_effect=predict):
+            result = route.forecast_data(live, t, log=log, n=8)
+        for s, (side, name, _) in enumerate(windows):
+            w = result['windows'][f'{side}-{name}']
+            self.assertEqual(w['forecast_model'], 'life36')
+            expected = [round(30 + (200 * (s + 1) / w['limit_usd'] if stamp >= t + D / 2 else 0), 3) for stamp in w['ts']]
+            self.assertEqual(len(set(expected)), 2)
+            self.assertEqual(w['paths'], [expected] * 8)
+
     def cost_rows(self, t):
         # $10 per hour from 9:00 to 18:00 every day for 21 days (as in WindowStateTests)
         rows = []
@@ -1120,6 +1304,8 @@ class ForecastDataTests(TempDirCase):
         self.assertEqual(list(d['windows']), ['claude-weekly_all'])        # the model-scoped window is not forecast
         w = d['windows']['claude-weekly_all']
         self.assertEqual(w['basis'], 'cost')
+        self.assertEqual(w['forecast_model'], 'life36')
+        self.assertTrue(w['forecast_basis'])
         self.assertAlmostEqual(w['step_s'], w['win'] * 60 / 100)          # Claude's length is estimated from the reads (about 7 days)
         self.assertEqual(len(w['ts']), 29)                                 # the steps of the period left (2 days of 7) after now
         self.assertEqual(w['ts'][-1], int(r))                              # the last step is the reset

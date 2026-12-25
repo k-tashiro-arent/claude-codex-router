@@ -135,6 +135,19 @@ grep -q '^pick: ' "$work/install.log" || fail "the installer did not show the de
 grep -q "CLAUDE_CONFIG_DIR=$CLAUDE_CONFIG_DIR " "$work/crontab.txt" || fail "the crontab line has no CLAUDE_CONFIG_DIR"
 pass "install ($MODE): files and crontab line"
 
+python3 "$DIR/bin/router.py" forecast-cost 0 3600.5 > "$work/cost-forecast.json"
+python3 - "$work/cost-forecast.json" <<'PY'
+import json, math, sys
+with open(sys.argv[1]) as stream:
+    result = json.load(stream)
+for name in ('claude', 'codex'):
+    zero, hour = result['sides'][name]['forecasts']
+    assert zero['horizon_seconds'] == 0 and all(x == 0 for x, _ in zero['atoms'])
+    assert hour['horizon_seconds'] == 3600.5
+    assert math.isclose(sum(p for _, p in hour['atoms']), 1.)
+PY
+pass "installed forecast-cost returns weighted USD distributions"
+
 # 2) reinstall: settings are kept, crontab lines do not increase
 echo '{"guard_risk": 0.7, "claude_min_interval": 0}' > "$DIR/config.json"   # 3) to 6) call the API every time
 install_once
@@ -343,6 +356,7 @@ out=$(python3 "$DIR/bin/router.py" now --json) || true
 python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert not any("stopped" in n for n in d["notes"]), d["notes"]' "$out" || fail "reported although periodic sampling is running"
 bash "$DIR/uninstall.sh" > /dev/null
 pass "now reports when periodic sampling has stopped"
+[[ ! -e "$DIR/bin/usd_forecast" ]] || fail "uninstall left the forecast package behind"
 
 # 11) delegation skills: installed when chosen, kept up to date, someone else's or edited ones are kept, removed by uninstall
 CS="$CLAUDE_CONFIG_DIR/skills/codex-offload"; XS="$HOME/.agents/skills/claude-offload"; RULES="$HOME/.codex/rules/claude-codex-router.rules"

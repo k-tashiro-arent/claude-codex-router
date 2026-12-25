@@ -66,6 +66,7 @@ if [[ -f "$rules" ]]; then
   echo "  removed the Codex rule $rules"
 fi
 rm -f "$DIR/bin/router.py" "$DIR/weights-default.json" "$DIR/sigma-default.json" "$DIR/.version" "$DIR/.scheduler"
+rm -rf "$DIR/bin/usd_forecast"
 rmdir "$DIR/bin" 2>/dev/null || true
 echo "Uninstall complete. The records and settings are kept: $DIR"
 echo "  to delete everything: rm -rf \"$DIR\""

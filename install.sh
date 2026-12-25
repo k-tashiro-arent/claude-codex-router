@@ -55,9 +55,14 @@ elif [[ -n "$no_claude" && -z "$no_codex" ]]; then
 fi
 
 # 2) Place the files
-mkdir -p "$DIR/bin" "$DIR/data"
-cp "$SRC/bin/router.py" "$DIR/bin/router.py"
-chmod +x "$DIR/bin/router.py"
+mkdir -p "$DIR/bin/usd_forecast" "$DIR/data"
+for module in "$SRC"/bin/usd_forecast/*.py; do
+  dest="$DIR/bin/usd_forecast/${module##*/}"
+  install -m 644 "$module" "$dest.$$.tmp"
+  mv -f "$dest.$$.tmp" "$dest"
+done
+install -m 755 "$SRC/bin/router.py" "$DIR/bin/router.py.$$.tmp"
+mv -f "$DIR/bin/router.py.$$.tmp" "$DIR/bin/router.py"
 rm -f "$DIR/sigma-default.json" "$DIR/weights-default.json" "$DIR/data/weights.json"   # tables of earlier versions (not used)
 
 # 3) Default settings (the user's settings are not overwritten)
