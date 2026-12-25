@@ -1,6 +1,6 @@
 # claude-codex-router
 
-バージョン **0.1.0**
+バージョン **0.2.0**
 
 Claude のプラン(Pro・Max など)と ChatGPT のプラン(Plus・Pro など。Codex はこのプランで使えます)を両方使っている人のためのツールです。Claude Code・Codex が作業の一部をほかに任せるとき(サブエージェントや、もう一方の CLI に渡すとき)に、任せる先を Claude と Codex のどちらにするとよいかを判定します。この README では、作業を任せる元の Claude Code・Codex を「任せる側」、作業を受け取るものを「任せる先」と呼びます。
 
